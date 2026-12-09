@@ -118,17 +118,31 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     rendererKey: required('SSP_MCP_RENDERER_API_KEY'),
     pabbly: process.env.SSP_MCP_PABBLY_V2_WEBHOOK && configuredUrl(process.env.SSP_MCP_PABBLY_V2_WEBHOOK)
   };
+  const reject = (reason) => {
+    console.warn(JSON.stringify({ event: 'ssp_mcp_oauth_rejected', reason }));
+    return false;
+  };
   const authorize = async (header) => {
     const token = /^Bearer (\S+)$/i.exec(header || '')?.[1];
-    if (!token) return false;
+    if (!token) return reject(header ? 'malformed_authorization_header' : 'missing_bearer');
     try {
       const { payload } = await jwtVerify(token, jwks, {
         issuer, audience: resource, subject, requiredClaims: ['exp']
       });
-      return payload.azp === clientId &&
-        typeof payload.scope === 'string' && payload.scope.split(/\s+/).includes('ssp:prospecting');
-    } catch {
-      return false;
+      if (payload.azp !== clientId) return reject('authorized_party_mismatch');
+      if (typeof payload.scope !== 'string' || !payload.scope.split(/\s+/).includes('ssp:prospecting')) {
+        return reject('prospecting_scope_missing');
+      }
+      return true;
+    } catch (error) {
+      const claim = ['iss', 'aud', 'sub', 'exp', 'nbf'].includes(error?.claim) ? error.claim : null;
+      if (error?.code === 'ERR_JWT_EXPIRED') return reject('token_expired');
+      if (error?.code === 'ERR_JWT_CLAIM_VALIDATION_FAILED' && claim) return reject('claim_' + claim);
+      if (error?.code === 'ERR_JWS_INVALID' || error?.code === 'ERR_JWT_INVALID') return reject('invalid_token_format');
+      if (error?.code === 'ERR_JWKS_NO_MATCHING_KEY') return reject('no_matching_signing_key');
+      if (error?.code === 'ERR_JWS_SIGNATURE_VERIFICATION_FAILED') return reject('invalid_signature');
+      if (error?.code === 'ERR_JWKS_TIMEOUT') return reject('signing_key_fetch_timeout');
+      return reject('verification_failed');
     }
   };
   createBridge(config, authorize).listen(process.env.PORT || 3000, '0.0.0.0');
