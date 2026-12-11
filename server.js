@@ -1359,6 +1359,11 @@ function buildSegmentsFromWordTimings(words, { maxWords = 7, maxChars = 46 } = {
   });
 }
 
+// The end card is the same saved narration for every prospect, so its word timings are computed once
+// per server start and reused. The key is a hash of the audio bytes + caption text, so replacing the MP3
+// or editing the caption text automatically triggers a fresh alignment.
+const ctaAlignmentCache = new Map();
+
 /** Ask ElevenLabs where each word of `text` is spoken in the narration audio. Returns null on any problem. */
 async function alignCtaWords(audioPath, text) {
   if (String(process.env.CTA_V2_CAPTION_ALIGN || "").toLowerCase() === "off") {
@@ -1368,10 +1373,21 @@ async function alignCtaWords(audioPath, text) {
     return null;
   }
   try {
+    const audioBuffer = await fs.promises.readFile(audioPath);
+    const cacheKey = require("crypto")
+      .createHash("sha256")
+      .update(audioBuffer)
+      .update("\u0000")
+      .update(text)
+      .digest("hex");
+    if (ctaAlignmentCache.has(cacheKey)) {
+      console.log("[PROSPECT V2] CTA caption timings reused from cache (no ElevenLabs call)");
+      return ctaAlignmentCache.get(cacheKey);
+    }
     const form = new FormData();
     form.append(
       "file",
-      new Blob([await fs.promises.readFile(audioPath)], { type: "audio/mpeg" }),
+      new Blob([audioBuffer], { type: "audio/mpeg" }),
       "cta-narration.mp3"
     );
     form.append("text", text);
@@ -1398,6 +1414,7 @@ async function alignCtaWords(audioPath, text) {
     ) {
       throw new Error("alignment returned no usable word timings");
     }
+    ctaAlignmentCache.set(cacheKey, words);
     return words;
   } catch (error) {
     console.warn(`[PROSPECT V2] CTA caption alignment unavailable, using even timing: ${error.message}`);
