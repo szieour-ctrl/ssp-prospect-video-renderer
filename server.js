@@ -1257,7 +1257,8 @@ function buildTimedCaptionSegmentsFromText(
 
 async function writeAssCaptions(
   filePath,
-  segments
+  segments,
+  { fontSize = 54, marginV = 105 } = {}
 ) {
   const header = `[Script Info]
 ScriptType: v4.00+
@@ -1268,7 +1269,7 @@ ScaledBorderAndShadow: yes
 
 [V4+ Styles]
 Format: Name,Fontname,Fontsize,PrimaryColour,SecondaryColour,OutlineColour,BackColour,Bold,Italic,Underline,StrikeOut,ScaleX,ScaleY,Spacing,Angle,BorderStyle,Outline,Shadow,Alignment,MarginL,MarginR,MarginV,Encoding
-Style: Property,DejaVu Sans,54,&H00FFFFFF,&H000000FF,&H80000000,&H64000000,-1,0,0,0,100,100,0,0,1,3,1,2,130,130,105,1
+Style: Property,DejaVu Sans,${fontSize},&H00FFFFFF,&H000000FF,&H80000000,&H64000000,-1,0,0,0,100,100,0,0,1,3,1,2,130,130,${marginV},1
 
 [Events]
 Format: Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text
@@ -1291,6 +1292,45 @@ Format: Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text
     `${header}${events}\n`,
     "utf8"
   );
+}
+
+// ---------- CTA (end card) captions ----------
+// The end card is a saved video + saved narration MP3, so its captions are timed from the written script
+// across the narration's duration (same method as the saved Card 2 audio).
+const DEFAULT_CTA_V2_CAPTION_TEXT =
+  "What a difference... I built SMARTSTAGE PRO to be a fast, easy solution for agents... and here's the cool part. " +
+  "With PRO Plus your final listing images can become a cinematic walkthrough video in about 15 minutes. " +
+  "This was just two of your listing photos. See what you can do with the rest... " +
+  "Ready to make a walkthrough for this listing? Scan the code to start your free trial...";
+
+/** Caption text for the end card: voice tags like [confident] / [pause] are dropped, spacing is tidied. */
+function cleanCtaCaptionText(raw) {
+  return String(raw || "")
+    .replace(/\[[^\]]*\]/g, " ")
+    .replace(/(\.{3}|\u2026)(?=\S)/g, "$1 ")
+    .replace(/\s+([\u2013\u2014])\s+/g, "$1 ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function buildCtaCaptionSegments(narrationDuration, rawText = process.env.CTA_V2_CAPTION_TEXT) {
+  if (String(process.env.CTA_V2_CAPTIONS || "").toLowerCase() === "off") {
+    return [];
+  }
+  const text = cleanCtaCaptionText(rawText || DEFAULT_CTA_V2_CAPTION_TEXT);
+  if (!text || !(Number(narrationDuration) > 0)) {
+    return [];
+  }
+  return buildTimedCaptionSegmentsFromText(text, Number(narrationDuration));
+}
+
+function ctaCaptionStyle() {
+  const fontSize = Number(process.env.CTA_V2_CAPTION_FONT_SIZE);
+  const marginV = Number(process.env.CTA_V2_CAPTION_MARGIN_V);
+  return {
+    fontSize: Number.isFinite(fontSize) && fontSize > 0 ? fontSize : 54,
+    marginV: Number.isFinite(marginV) && marginV >= 0 ? marginV : 105
+  };
 }
 
 async function generateElevenLabsNarration({
@@ -2119,8 +2159,12 @@ async function renderFinalV2({
   card1Duration,
   card2Duration,
   ctaDuration,
+  ctaCaptionsPath = null,
   fps = 30
 }) {
+  const ctaAss = ctaCaptionsPath
+    ? `,ass='${ctaCaptionsPath.replace(/\\/g, "/").replace(/:/g, "\\:")}'`
+    : "";
   const transformDuration = 18;
   const totalDuration =
     card1Duration +
@@ -2135,7 +2179,7 @@ async function renderFinalV2({
     `[1:v]scale=1920:1080:force_original_aspect_ratio=increase,crop=1920:1080,fps=${fps},setsar=1,setpts=PTS-STARTPTS[v1]`,
     `[2:v]scale=1920:1080:force_original_aspect_ratio=increase,crop=1920:1080,fps=${fps},setsar=1,setpts=PTS-STARTPTS[v2]`,
     `[3:v]scale=1920:1080:force_original_aspect_ratio=increase,crop=1920:1080,fps=${fps},setsar=1,setpts=PTS-STARTPTS[v3]`,
-    `[4:v]scale=1920:1080:force_original_aspect_ratio=increase,crop=1920:1080,fps=${fps},setsar=1,setpts=PTS-STARTPTS[v4]`,
+    `[4:v]scale=1920:1080:force_original_aspect_ratio=increase,crop=1920:1080,fps=${fps},setsar=1,setpts=PTS-STARTPTS${ctaAss}[v4]`,
     "[v0][v1][v2][v3][v4]concat=n=5:v=1:a=0[video]",
 
     `[0:a]aresample=48000,aformat=channel_layouts=stereo,apad=pad_dur=1,atrim=0:${card1Duration},asetpts=PTS-STARTPTS,loudnorm=I=-16:TP=-1.5:LRA=7,asplit=2[a0mix][a0sc]`,
@@ -2845,6 +2889,11 @@ app.post(
           workDir,
           "captions-card-2.ass"
         ),
+      captionsCta:
+        path.join(
+          workDir,
+          "captions-cta.ass"
+        ),
       card1:
         path.join(
           workDir,
@@ -3080,6 +3129,19 @@ app.post(
         )
       ]);
 
+      const ctaCaptionSegments =
+        buildCtaCaptionSegments(
+          ctaNarrationDuration
+        );
+
+      if (ctaCaptionSegments.length) {
+        await writeAssCaptions(
+          paths.captionsCta,
+          ctaCaptionSegments,
+          ctaCaptionStyle()
+        );
+      }
+
       const cardDuration1 =
         Number(
           (
@@ -3197,6 +3259,10 @@ app.post(
           card2Duration:
             cardDuration2,
           ctaDuration,
+          ctaCaptionsPath:
+            ctaCaptionSegments.length
+              ? paths.captionsCta
+              : null,
           fps:
             frameRate
         });
