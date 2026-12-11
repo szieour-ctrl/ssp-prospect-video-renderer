@@ -1324,6 +1324,107 @@ function buildCtaCaptionSegments(narrationDuration, rawText = process.env.CTA_V2
   return buildTimedCaptionSegmentsFromText(text, Number(narrationDuration));
 }
 
+/**
+ * Group word timings ({text,start,end}) into caption lines, same grouping rules as the
+ * text-only version, but each line starts/ends where its words are actually spoken.
+ */
+function buildSegmentsFromWordTimings(words, { maxWords = 7, maxChars = 46 } = {}) {
+  const groups = [];
+  let group = [];
+  const flush = () => {
+    if (group.length) {
+      groups.push(group);
+      group = [];
+    }
+  };
+  for (const w of words) {
+    const candidate = [...group, w].map(x => x.text).join(" ");
+    if (group.length && (group.length + 1 > maxWords || candidate.length > maxChars)) {
+      flush();
+    }
+    group.push(w);
+    if (/[.!?]$/.test(w.text) && group.length >= 2) {
+      flush();
+    }
+  }
+  flush();
+
+  return groups.map((g, i) => {
+    const start = g[0].start;
+    const lastEnd = g[g.length - 1].end;
+    const nextStart = i + 1 < groups.length ? groups[i + 1][0].start : Infinity;
+    // hold the line a touch past the last word, but never into the next line
+    const end = Math.max(start + 0.3, Math.min(lastEnd + 0.35, nextStart));
+    return { text: g.map(x => x.text).join(" "), start, end };
+  });
+}
+
+/** Ask ElevenLabs where each word of `text` is spoken in the narration audio. Returns null on any problem. */
+async function alignCtaWords(audioPath, text) {
+  if (String(process.env.CTA_V2_CAPTION_ALIGN || "").toLowerCase() === "off") {
+    return null;
+  }
+  if (!process.env.ELEVENLABS_API_KEY) {
+    return null;
+  }
+  try {
+    const form = new FormData();
+    form.append(
+      "file",
+      new Blob([await fs.promises.readFile(audioPath)], { type: "audio/mpeg" }),
+      "cta-narration.mp3"
+    );
+    form.append("text", text);
+    const response = await fetch("https://api.elevenlabs.io/v1/forced-alignment", {
+      method: "POST",
+      headers: { "xi-api-key": process.env.ELEVENLABS_API_KEY },
+      body: form,
+      signal: AbortSignal.timeout(90000)
+    });
+    if (!response.ok) {
+      throw new Error(`HTTP ${response.status}`);
+    }
+    const data = await response.json();
+    const words = (Array.isArray(data.words) ? data.words : [])
+      .map(w => ({
+        text: String(w.text || "").trim(),
+        start: Number(w.start),
+        end: Number(w.end)
+      }))
+      .filter(w => w.text);
+    if (
+      !words.length ||
+      words.some(w => !Number.isFinite(w.start) || !Number.isFinite(w.end) || w.end < w.start)
+    ) {
+      throw new Error("alignment returned no usable word timings");
+    }
+    return words;
+  } catch (error) {
+    console.warn(`[PROSPECT V2] CTA caption alignment unavailable, using even timing: ${error.message}`);
+    return null;
+  }
+}
+
+/** End-card captions timed to the spoken audio when possible, evenly spread otherwise. */
+async function buildCtaCaptionSegmentsAligned(narrationPath, narrationDuration, rawText = process.env.CTA_V2_CAPTION_TEXT) {
+  if (String(process.env.CTA_V2_CAPTIONS || "").toLowerCase() === "off") {
+    return [];
+  }
+  const text = cleanCtaCaptionText(rawText || DEFAULT_CTA_V2_CAPTION_TEXT);
+  if (!text) {
+    return [];
+  }
+  const words = await alignCtaWords(narrationPath, text);
+  if (words) {
+    const segments = buildSegmentsFromWordTimings(words);
+    console.log(
+      `[PROSPECT V2] CTA captions aligned to audio: ${segments.length} lines, first at ${segments[0].start.toFixed(2)}s, last ends ${segments[segments.length - 1].end.toFixed(2)}s of ${Number(narrationDuration).toFixed(2)}s`
+    );
+    return segments;
+  }
+  return buildCtaCaptionSegments(narrationDuration, rawText);
+}
+
 function ctaCaptionStyle() {
   const fontSize = Number(process.env.CTA_V2_CAPTION_FONT_SIZE);
   const marginV = Number(process.env.CTA_V2_CAPTION_MARGIN_V);
@@ -3148,7 +3249,8 @@ app.post(
       ]);
 
       const ctaCaptionSegments =
-        buildCtaCaptionSegments(
+        await buildCtaCaptionSegmentsAligned(
+          paths.ctaNarration,
           ctaNarrationDuration
         );
 
