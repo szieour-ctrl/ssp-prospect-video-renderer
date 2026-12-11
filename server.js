@@ -2929,6 +2929,24 @@ app.post(
         `[PROSPECT V2] Starting render for ${prospectFolder}`
       );
 
+      {
+        // Config actually in effect for this render (no secrets: names/ids only).
+        const tail = value => {
+          try {
+            const u = new URL(String(value || ""));
+            return u.host + u.pathname.split("/").slice(-2).join("/");
+          } catch {
+            return String(value || "(unset)");
+          }
+        };
+        console.log(
+          `[PROSPECT V2] config voice=${process.env.ELEVENLABS_VOICE_ID || "(unset)"} model=${process.env.ELEVENLABS_MODEL_ID || "(unset, default eleven_v3)"} ` +
+          `cta_template=${tail(process.env.CTA_V2_TEMPLATE_URL)} cta_narration=${tail(process.env.CTA_V2_NARRATION_URL)} ` +
+          `card2_audio=${tail(card_2_audio_url || process.env.COMPLIANCE_CARD2_AUDIO_URL)} ` +
+          `card2_audio_from_request=${Boolean(card_2_audio_url)} campaign=${campaign_tag || "(none)"}`
+        );
+      }
+
       const mediaDownloads = [
         downloadMedia(
           interior_before_image_url,
